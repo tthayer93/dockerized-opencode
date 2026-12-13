@@ -48,7 +48,14 @@ jobs:
           fi
 
           number=$(echo "$pr_json" | jq -r '.number')
-          pr_id=$(echo "$pr_json" | jq -r '.id')
+          # The REST /commits/{sha}/pulls object carries both a numeric database `id`
+          # and a base64 GraphQL `node_id`. enablePullRequestAutoMerge wants the latter;
+          # passing `id` fails with "Could not resolve to a node with the global id of".
+          pr_id=$(echo "$pr_json" | jq -r '.node_id')
+          if [ -z "$pr_id" ] || [ "$pr_id" = "null" ]; then
+            echo "::error::PR #${number} has no node_id; cannot call enablePullRequestAutoMerge"
+            exit 1
+          fi
           echo "Enabling auto-merge (squash) on Dependabot PR #${number}"
 
           # Call enablePullRequestAutoMerge directly rather than `gh pr merge --auto`:
