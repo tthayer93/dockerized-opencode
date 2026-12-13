@@ -6,6 +6,10 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
+  # The automerge workflow merges with GITHUB_TOKEN, and a merge made with that
+  # token creates no push event, so publishing would never start. It dispatches
+  # this workflow explicitly after merging instead.
+  workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io
