@@ -1,9 +1,8 @@
 name: Auto-merge Dependabot PRs
 
-# Runs after the build workflow completes. Uses workflow_run (rather than a
-# pull_request trigger) so it executes in the unrestricted default-branch
-# context with a writable token — Dependabot's own PR runs get a read-only
-# token and cannot merge/approve themselves.
+# Runs after the build workflow completes. workflow_run executes in the
+# unrestricted default-branch context, so the token here has write access --
+# Dependabot's own PR runs get a read-only token and cannot merge themselves.
 on:
   workflow_run:
     workflows: ["Build and Publish Docker Image"]
@@ -12,6 +11,8 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  # Needed to dispatch the publish workflow after merging (see the note there).
+  actions: write
 
 jobs:
   automerge:
@@ -20,7 +21,7 @@ jobs:
       github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
-      - name: Enable auto-merge on green Dependabot PRs
+      - name: Merge green Dependabot PR and publish
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -28,12 +29,12 @@ jobs:
         run: |
           # Actions runs each step as `bash -e {0}`. `set -uo pipefail` does not clear
           # that -e, so it has to be switched off explicitly: under -e a failing
-          # `out=$(gh api ...)` is a failed simple command, which aborts the step
-          # before the retry loop below can log the error or try again.
+          # `out=$(command ...)` is a failed simple command, which aborts the step
+          # before the handling below can run.
           set -uo pipefail
           set +e
 
-          # Resolve the PR that this successful build belongs to.
+          # Resolve the PR this successful build belongs to.
           rc=0
           pr_json=$(gh api "repos/${REPO}/commits/${HEAD_SHA}/pulls" \
             --jq '[.[] | select(.user.login=="dependabot[bot]" and .state=="open")] | .[0] // empty') || rc=$?
@@ -41,61 +42,94 @@ jobs:
             echo "::error::could not look up the PR for ${HEAD_SHA} (rc=${rc})"
             exit 1
           fi
-
           if [ -z "$pr_json" ]; then
             echo "No open Dependabot PR for ${HEAD_SHA}; nothing to do."
             exit 0
           fi
 
           number=$(echo "$pr_json" | jq -r '.number')
-          # The REST /commits/{sha}/pulls object carries both a numeric database `id`
-          # and a base64 GraphQL `node_id`. enablePullRequestAutoMerge wants the latter;
-          # passing `id` fails with "Could not resolve to a node with the global id of".
-          pr_id=$(echo "$pr_json" | jq -r '.node_id')
-          if [ -z "$pr_id" ] || [ "$pr_id" = "null" ]; then
-            echo "::error::PR #${number} has no node_id; cannot call enablePullRequestAutoMerge"
-            exit 1
-          fi
-          echo "Enabling auto-merge (squash) on Dependabot PR #${number}"
+          echo "Green build for Dependabot PR #${number}; attempting squash merge"
 
-          # Call enablePullRequestAutoMerge directly rather than `gh pr merge --auto`:
-          # gh switches to a *direct* merge once every check is green, and direct merges
-          # of PRs that touch workflow files are rejected for a workflow token. Enabling
-          # auto-merge hands the merge to GitHub, which performs it as soon as the
-          # required check is green and the branch is up to date.
-          query='mutation($id: ID!) {
-            enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH}) {
-              pullRequest { number autoMergeRequest { enabledAt } }
-            }
-          }'
-
+          # Merge directly rather than enabling auto-merge. Three reasons, each observed
+          # in this repo's run history:
+          #   - enablePullRequestAutoMerge is rejected outright once a PR is fully
+          #     mergeable ("UNPROCESSABLE: Pull request is in clean status"), which is
+          #     exactly the state a just-passed build leaves it in;
+          #   - GitHub performs an auto-merge as the app that enabled it, and a merge
+          #     performed under GITHUB_TOKEN does not start the publish workflow;
+          #   - a direct merge is what actually lands the change we want published.
+          merged=0
+          needs_rebase=0
+          manual=0
           attempt=0
           while :; do
             attempt=$((attempt + 1))
-            # `|| rc=$?` keeps the assignment inside an OR-list so a non-zero `gh`
-            # status cannot abort the step; the status is still captured.
             rc=0
-            out=$(gh api graphql -f query="$query" -f id="$pr_id" 2>&1) || rc=$?
-            echo "attempt ${attempt} (rc=${rc}): $(echo "$out" | head -c 500)"
+            out=$(gh pr merge "$number" --repo "$REPO" --squash --delete-branch 2>&1) || rc=$?
+            echo "attempt ${attempt} (rc=${rc}): $(echo "$out" | head -c 400)"
 
-            if [ "$rc" -eq 0 ] && ! echo "$out" | grep -q '"errors"'; then
-              echo "Auto-merge enabled on #${number}; GitHub will squash-merge it once green and up to date."
-              exit 0
+            if [ "$rc" -eq 0 ]; then
+              merged=1
+              break
             fi
 
-            # Multiple builds can land on one PR head, so "already enabled" is normal.
-            if echo "$out" | grep -qi 'already enabled'; then
-              echo "Auto-merge was already enabled on #${number}."
-              exit 0
+            # Ruleset requires the branch to be current; Dependabot has to rebase it.
+            if echo "$out" | grep -qiE 'not up to date|behind'; then
+              needs_rebase=1
+              break
+            fi
+
+            # PRs that edit .github/workflows/* cannot be merged by a workflow token:
+            #   refusing to allow a GitHub App to create or update workflow ... without
+            #   'workflows' permission
+            # The repository will not grant that permission, so these need a human.
+            if echo "$out" | grep -qiE 'create or update workflow|workflows. permission'; then
+              manual=1
+              break
             fi
 
             if [ "$attempt" -ge 6 ]; then
-              echo "::error::could not enable auto-merge on #${number} after ${attempt} attempts"
+              echo "::error::could not merge #${number} after ${attempt} attempts"
               exit 1
             fi
-
-            # Usually "Required status check is expected": the workflow_run event can
-            # arrive a beat before the finished check is visible to the ruleset.
             echo "not ready yet; retrying in 10s"
             sleep 10
           done
+
+          if [ "$needs_rebase" -eq 1 ]; then
+            # Ask Dependabot to rebase; its new build re-triggers this workflow. The
+            # marker keeps a stubborn branch from being re-rebased on every run.
+            marker="<!-- automerge:rebase:${HEAD_SHA} -->"
+            if gh api "repos/${REPO}/issues/${number}/comments" --jq '.[].body' 2>/dev/null | grep -qF "$marker"; then
+              echo "::warning::#${number} is still behind main after a rebase request; merge it manually"
+              exit 0
+            fi
+            echo "PR #${number} is behind main; asking Dependabot to rebase"
+            gh pr comment "$number" --repo "$REPO" --body "/dependabot rebase
+
+            ${marker}"
+            exit 0
+          fi
+
+          if [ "$manual" -eq 1 ]; then
+            echo "::warning::#${number} edits workflow files, which this workflow's token may not merge. Run: gh pr merge ${number} --squash"
+            exit 0
+          fi
+
+          if [ "$merged" -ne 1 ]; then
+            echo "::error::#${number} was neither merged nor explained"
+            exit 1
+          fi
+
+          # A merge performed with GITHUB_TOKEN does not create a push event, so the
+          # publish workflow would never run and the new image would never ship.
+          # Dispatch it explicitly against main.
+          echo "Merged #${number}; dispatching the publish workflow for main"
+          rc=0
+          gh api -X POST "repos/${REPO}/actions/workflows/docker-image.yml/dispatches" \
+            -f ref=main 2>&1 || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::merged #${number} but could not dispatch the publish workflow (rc=${rc}); run: gh workflow run docker-image.yml --ref main"
+            exit 1
+          fi
+          echo "Publish workflow dispatched for main"
