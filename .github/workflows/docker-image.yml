@@ -49,7 +49,11 @@ jobs:
             type=ref,event=branch
             type=sha,prefix=,format=short
             type=semver,pattern={{version}}
-            type=raw,value=latest,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+            # Gate on the ref, not the event: automerge merges with GITHUB_TOKEN, which
+            # creates no push event, and then dispatches this workflow -- gating on
+            # event_name == 'push' would rebuild main and leave `latest` on the old image.
+            # pull_request runs have ref refs/pull/N/merge, so they stay excluded.
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v7
