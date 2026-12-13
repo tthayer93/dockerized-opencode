@@ -26,13 +26,21 @@ jobs:
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          # Not `set -e`: the mutation is called in a retry loop whose exit status
-          # is inspected explicitly.
+          # Actions runs each step as `bash -e {0}`. `set -uo pipefail` does not clear
+          # that -e, so it has to be switched off explicitly: under -e a failing
+          # `out=$(gh api ...)` is a failed simple command, which aborts the step
+          # before the retry loop below can log the error or try again.
           set -uo pipefail
+          set +e
 
           # Resolve the PR that this successful build belongs to.
+          rc=0
           pr_json=$(gh api "repos/${REPO}/commits/${HEAD_SHA}/pulls" \
-            --jq '[.[] | select(.user.login=="dependabot[bot]" and .state=="open")] | .[0] // empty')
+            --jq '[.[] | select(.user.login=="dependabot[bot]" and .state=="open")] | .[0] // empty') || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::could not look up the PR for ${HEAD_SHA} (rc=${rc})"
+            exit 1
+          fi
 
           if [ -z "$pr_json" ]; then
             echo "No open Dependabot PR for ${HEAD_SHA}; nothing to do."
@@ -57,8 +65,10 @@ jobs:
           attempt=0
           while :; do
             attempt=$((attempt + 1))
-            out=$(gh api graphql -f query="$query" -f id="$pr_id" 2>&1)
-            rc=$?
+            # `|| rc=$?` keeps the assignment inside an OR-list so a non-zero `gh`
+            # status cannot abort the step; the status is still captured.
+            rc=0
+            out=$(gh api graphql -f query="$query" -f id="$pr_id" 2>&1) || rc=$?
             echo "attempt ${attempt} (rc=${rc}): $(echo "$out" | head -c 500)"
 
             if [ "$rc" -eq 0 ] && ! echo "$out" | grep -q '"errors"'; then

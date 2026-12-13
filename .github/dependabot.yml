@@ -1,15 +1,15 @@
 version: 2
-registries:
-  ghcr:
-    type: docker-registry
-    url: https://ghcr.io
-    username: tthayer93
-    password: ${{ secrets.GHCR_PAT }}
+# No `registries:` block on purpose. The pinned base image
+# (ghcr.io/anomalyco/opencode) is public, so Dependabot resolves it anonymously.
+# Credentials here would need an Actions secret, and a reference to one that does
+# not exist makes every docker-ecosystem run fail outright:
+#   Error: fetching credentials: unexpected status code: 422:
+#   {"errors":[{"status":422,"title":"Secret Not Found","detail":"GHCR_PAT"}]}
+# Re-add this only if the base image ever moves to a private registry, and only
+# once the secret it names actually exists in Settings -> Secrets -> Actions.
 updates:
   - package-ecosystem: "docker"
     directory: "/"
-    registries:
-      - ghcr
     schedule:
       interval: "weekly"
     commit-message:
